@@ -1,7 +1,7 @@
 // context-gauge mod의 입력창 위 사용량 칸(컨텍스트·5h·7d·소진 예상) 표시 동작 테스트
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { On, SessionRateLimit } from 'claude-code'
+import type { On, SessionRateLimit, SessionUsage } from 'claude-code'
 
 const SURFACES = ['terminal', 'desktop'] as const
 const PLUGIN = 'context-gauge'
@@ -70,6 +70,28 @@ for (const surface of SURFACES) {
     const ui = await mount($)
 
     expect(await ui.find({ key: 'context' })).toBeUndefined()
+  })
+
+  test(`${surface}: 모델 창 퍼센트 뒤에 자동 압축 기준 퍼센트를 함께 표시한다`, async ($, on) => {
+    setup(on)
+    on('session.usage', () => ({
+      value: { context: { window: 200_000, breakdown: { rawMaxTokens: 100_000 } } } as unknown as SessionUsage,
+    }))
+    await measure($, 72_000, 36)
+    const ui = await mount($)
+
+    expect(await ui.find({ type: 'Text', text: '36%' })).toBeDefined()
+    const compact = await ui.find({ type: 'Text', text: '압축 72%' })
+    expect(compact?.props.color).toBe('red')
+  })
+
+  test(`${surface}: 압축 기준 창을 알 수 없으면 압축 퍼센트를 그리지 않는다`, async ($, on) => {
+    setup(on)
+    await measure($, 84_000, 42)
+    const ui = await mount($)
+
+    expect(await ui.find({ type: 'Text', text: '42%' })).toBeDefined()
+    expect((await ui.findAll({ type: 'Text' })).some(node => String(node.text).startsWith('압축'))).toBe(false)
   })
 
   test(`${surface}: 컨텍스트 칸에 토큰과 퍼센트를 표시한다`, async ($, on) => {
@@ -228,12 +250,12 @@ test('terminal: 한도 막대를 사용(█)·경과 시간(▒)·빈칸(░)으
 
 test('terminal: 칸 폭을 같게 맞추고 남는 만큼 칸마다 막대를 늘린다', async ($, on) => {
   setup(on)
-  // 100칸이면 칸마다 (100 - 칸 사이 6 - 닫기 4) / 3 = 30칸. 막대 최소 4칸 기준 5h는 21칸이라 막대 13칸(사용 5·빗금 2·빈칸 6),
+  // 101칸이면 칸마다 (101 - 칸 사이 구분선·간격 7 - 닫기 4) / 3 = 30칸. 막대 최소 4칸 기준 5h는 21칸이라 막대 13칸(사용 5·빗금 2·빈칸 6),
   // 7d는 22칸이라 막대 12칸(사용 4·빗금 5·빈칸 3)
   await measure($, 236_287, 50)
   await measure($, 237_000, 50, [FIVE_HOUR, SEVEN_DAY])
   const ui = await $.ui.mount({
-    plugin: PLUGIN, surface: 'terminal', component: 'AbovePrompt', props: { ...BAND, bodyColumns: 100 },
+    plugin: PLUGIN, surface: 'terminal', component: 'AbovePrompt', props: { ...BAND, bodyColumns: 101 },
   })
 
   for (const key of ['context', 'five_hour', 'seven_day']) expect((await ui.find({ key }))?.props.minWidth).toBe(30)
@@ -241,13 +263,15 @@ test('terminal: 칸 폭을 같게 맞추고 남는 만큼 칸마다 막대를 �
   for (const bar of ['█████', '▒▒', '░░░░░░', '████', '▒▒▒▒▒', '░░░']) expect(textsEqual(texts, bar)).toHaveLength(1)
 })
 
-test('desktop: 칸을 둥근 테두리로, 막대와 스파크라인을 SVG로 그린다', async ($, on) => {
+test('desktop: 칸을 테두리·배경 없이, 막대와 스파크라인을 SVG로 그린다', async ($, on) => {
   setup(on)
   await measure($, 80_000, 40)
   await measure($, 84_000, 42, [FIVE_HOUR])
   const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'AbovePrompt', props: BAND })
 
-  expect((await ui.find({ key: 'context' }))?.props.borderStyle).toBe('round')
+  const context = await ui.find({ key: 'context' })
+  expect(context?.props.borderStyle).toBeUndefined()
+  expect(context?.props.backgroundColor).toBeUndefined()
   const svgs = await ui.findAll({ type: 'Svg' })
   expect(svgs.find(svg => svg.props.alt === 'Context history')?.props.source).toContain('<rect')
   const bar = svgs.find(svg => svg.props.alt === '5h 38%')
@@ -256,23 +280,23 @@ test('desktop: 칸을 둥근 테두리로, 막대와 스파크라인을 SVG로 �
   expect(await ui.find({ text: /█/ })).toBeUndefined()
 })
 
-// 터미널 폭 계산 기준(스파크라인 2칸, 5h·7d, 막대 최소 4칸, 칸 사이·닫기 10칸). 같은 폭이면 가장 넓은 칸 × 3, 내용 폭이면 칸 합계가 든다.
-// 같은 폭: 전체 표시와 스파크라인 제외 모두 76칸(가장 넓은 7d 22칸), 리셋·토큰 수 제외 52칸, 막대 제외 37칸
-// 내용 폭: 전체 표시 67칸, 스파크라인 제외 64칸, 리셋·토큰 수 제외 44칸, 막대 제외 34칸
+// 터미널 폭 계산 기준(스파크라인 2칸, 5h·7d, 막대 최소 4칸, 칸 사이 구분선·간격과 닫기 11칸). 같은 폭이면 가장 넓은 칸 × 3, 내용 폭이면 칸 합계가 든다.
+// 같은 폭: 전체 표시와 스파크라인 제외 모두 77칸(가장 넓은 7d 22칸), 리셋·토큰 수 제외 53칸, 막대 제외 38칸
+// 내용 폭: 전체 표시 68칸, 스파크라인 제외 65칸, 리셋·토큰 수 제외 45칸, 막대 제외 35칸
 // 더 많이 보이는 쪽을 고르고, 같으면 같은 폭으로 그린다
 const BAR = /^█+$/
 const SPARK = '▁█'
 const RESPONSIVE = [
-  { columns: 76, shown: [SPARK, BAR, '2h12', '237k'], hidden: [], isEqual: true },
-  { columns: 75, shown: [SPARK, BAR, '2h12', '237k'], hidden: [], isEqual: false },
-  { columns: 67, shown: [SPARK, BAR, '2h12', '237k'], hidden: [], isEqual: false },
-  { columns: 66, shown: [BAR, '2h12', '237k'], hidden: [SPARK], isEqual: false },
-  { columns: 64, shown: [BAR, '2h12', '237k'], hidden: [SPARK], isEqual: false },
-  { columns: 63, shown: [BAR, '50%', '38%'], hidden: [SPARK, '2h12', '237k'], isEqual: true },
-  { columns: 51, shown: [BAR, '50%', '38%'], hidden: [SPARK, '2h12', '237k'], isEqual: false },
-  { columns: 44, shown: [BAR, '50%', '38%'], hidden: [SPARK, '2h12', '237k'], isEqual: false },
-  { columns: 43, shown: ['50%', '38%', '33%'], hidden: [BAR, '2h12', '237k'], isEqual: true },
-  { columns: 30, shown: ['50%', '38%', '33%'], hidden: [BAR, '2h12', '237k'], isEqual: true },
+  { columns: 77, shown: [SPARK, BAR, '2h12', '237k'], hidden: [], isEqual: true },
+  { columns: 76, shown: [SPARK, BAR, '2h12', '237k'], hidden: [], isEqual: false },
+  { columns: 68, shown: [SPARK, BAR, '2h12', '237k'], hidden: [], isEqual: false },
+  { columns: 67, shown: [BAR, '2h12', '237k'], hidden: [SPARK], isEqual: false },
+  { columns: 65, shown: [BAR, '2h12', '237k'], hidden: [SPARK], isEqual: false },
+  { columns: 64, shown: [BAR, '50%', '38%'], hidden: [SPARK, '2h12', '237k'], isEqual: true },
+  { columns: 52, shown: [BAR, '50%', '38%'], hidden: [SPARK, '2h12', '237k'], isEqual: false },
+  { columns: 45, shown: [BAR, '50%', '38%'], hidden: [SPARK, '2h12', '237k'], isEqual: false },
+  { columns: 44, shown: ['50%', '38%', '33%'], hidden: [BAR, '2h12', '237k'], isEqual: true },
+  { columns: 31, shown: ['50%', '38%', '33%'], hidden: [BAR, '2h12', '237k'], isEqual: true },
 ] as const
 
 for (const { columns, shown, hidden, isEqual } of RESPONSIVE) {
@@ -308,12 +332,12 @@ test('desktop: 칸의 위아래 여백을 두지 않는다', async ($, on) => {
   await measure($, 84_000, 42)
   const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'AbovePrompt', props: BAND })
 
-  expect((await ui.find({ key: 'context' }))?.props.paddingY).toBe(0)
+  expect((await ui.find({ key: 'context' }))?.props.paddingY).toBeUndefined()
 })
 
-// 데스크톱 폭 계산 기준(5h·7d, 글자 0.92칸, 칸 안 간격 0.5칸, 간격·닫기·여유 8칸):
-// 내용 폭으로 전체 표시는 11.86 + 16.7 + 17.62 + 8 = 54.18칸이라 55칸부터. 앱에서 실측한 밴드 폭은 85칸
-for (const { columns, isFull } of [{ columns: 85, isFull: true }, { columns: 55, isFull: true }, { columns: 54, isFull: false }] as const) {
+// 데스크톱 폭 계산 기준(5h·7d, 글자 0.92칸, 칸 안 간격 0.5칸, 칸 사이 구분선·간격과 닫기·여유 12칸, 칸 테두리 없음):
+// 내용 폭으로 전체 표시는 9.86 + 14.7 + 15.62 + 12 = 52.18칸이라 53칸부터. 앱에서 실측한 밴드 폭은 85칸
+for (const { columns, isFull } of [{ columns: 85, isFull: true }, { columns: 53, isFull: true }, { columns: 52, isFull: false }] as const) {
   test(`desktop: ${columns}칸이면 스파크라인을 ${isFull ? '그린다' : '뺀다'}`, async ($, on) => {
     setup(on)
     await measure($, 236_287, 50)
@@ -329,7 +353,7 @@ for (const { columns, isFull } of [{ columns: 85, isFull: true }, { columns: 55,
 
 test('desktop: 칸 폭을 같게 맞추고 남는 만큼 한도 막대 SVG를 넓힌다', async ($, on) => {
   setup(on)
-  // 85칸이면 칸마다 (85 - 간격·닫기·여유 8) / 3 = 25칸. 막대 최소 12px 기준 5h는 16.7칸이라 8칸(72px)을 더해 12px → 84px
+  // 85칸이면 칸마다 (85 - 간격·닫기·여유 11) / 3 = 24.67칸. 막대 최소 12px 기준 5h는 14.7칸이라 9칸(81px)을 더해 12px → 93px
   await measure($, 236_287, 50)
   await measure($, 237_000, 50, [FIVE_HOUR, SEVEN_DAY])
   const ui = await $.ui.mount({
@@ -337,12 +361,28 @@ test('desktop: 칸 폭을 같게 맞추고 남는 만큼 한도 막대 SVG를 �
   })
 
   const bar = (await ui.findAll({ type: 'Svg' })).find(svg => svg.props.alt === '5h 38%')
-  expect(bar?.props.width).toBe(84)
-  expect(bar?.props.source).toContain('width="84"')
-  for (const key of ['context', 'five_hour', 'seven_day']) expect((await ui.find({ key }))?.props.minWidth).toBe(25)
+  expect(bar?.props.width).toBe(93)
+  expect(bar?.props.source).toContain('width="93"')
+  for (const key of ['context', 'five_hour', 'seven_day']) expect((await ui.find({ key }))?.props.minWidth).toBe(24)
 })
 
 for (const surface of SURFACES) {
+  test(`${surface}: 칸 사이 구분선은 진하게, 칸 안 구분선은 흐리게 그린다`, async ($, on) => {
+    setup(on)
+    await measure($, 84_000, 42, [FIVE_HOUR, SEVEN_DAY])
+    const ui = await $.ui.mount({ plugin: PLUGIN, surface, component: 'AbovePrompt', props: BAND })
+
+    expect(await ui.find({ key: 'gap-context' })).toBeUndefined()
+    for (const key of ['gap-five_hour', 'gap-seven_day']) expect(await ui.find({ key })).toBeDefined()
+    // 칸 사이 2개는 진하게, 5h·7d 칸 안의 리셋 구분선 2개는 흐리게
+    const lines = await ui.findAll({ type: 'Text', text: '│' })
+    expect(lines).toHaveLength(4)
+    // 칸 안 구분선: 데스크톱은 반투명 회색으로 더 흐리게, 터미널은 흐린 글자
+    const faint = (line: (typeof lines)[number]) =>
+      surface === 'desktop' ? line.props.color === '#80808059' : line.props.dimColor === true
+    expect(lines.filter(faint)).toHaveLength(2)
+  })
+
   test(`${surface}: 남는 자투리는 칸을 넓혀 채운다`, async ($, on) => {
     setup(on)
     await measure($, 84_000, 42, [FIVE_HOUR, SEVEN_DAY])
@@ -647,11 +687,11 @@ test('desktop: 체크리스트 칸은 다른 칸의 3분의 2 폭을 받는다',
   setup(on)
   serveChecklist(on, { text: '- [x] a\n- [x] b' })
   await measure($, 84_000, 42, [FIVE_HOUR, SEVEN_DAY])
-  // 85칸에서 간격·버튼 2개·여유 14칸을 빼면 71칸, 비율 합 3⅔으로 나누면 한 몫 19.36칸: 다른 칸 19칸, 체크리스트 칸 12칸
-  const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'AbovePrompt', props: { ...BAND, bodyColumns: 85 } })
+  // 86칸에서 구분선·간격·버튼 2개·여유 20칸을 빼면 66칸, 비율 합 3⅔으로 나누면 한 몫 18칸: 다른 칸 18칸, 체크리스트 칸 12칸
+  const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'AbovePrompt', props: { ...BAND, bodyColumns: 86 } })
 
   for (const key of ['context', 'five_hour', 'seven_day']) {
-    expect((await ui.find({ key }))?.props.minWidth).toBe(19)
+    expect((await ui.find({ key }))?.props.minWidth).toBe(18)
   }
   const checklist = await ui.find({ key: 'checklist' })
   expect(checklist?.props.minWidth).toBe(12)

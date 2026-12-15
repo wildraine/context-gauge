@@ -37,6 +37,9 @@ const NEXT_MAX_CELLS = 24
 const WIDE_CHAR = /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/
 
 const CONTEXT_LEVEL_PERCENTS = [50, 60, 70]
+// 자동 압축 기준 퍼센트 앞 글자. 한글 두 자는 화면에서 두 칸씩 차지한다.
+const COMPACT_LABEL = '압축'
+const COMPACT_WIDE_CELLS = COMPACT_LABEL.length
 const LIMIT_LEVEL_PERCENTS = [70, 80, 90]
 const LEVEL_COLORS = ['green', 'yellow', '#ff8700', 'red']
 const LEVEL_ICONS = ['☀', '⛅', '☁', '⛈']
@@ -53,14 +56,10 @@ const HOURS_PER_DAY = 24
 const DAY_MS = HOURS_PER_DAY * HOUR_MS
 const TICK_MS = MINUTE_MS
 
-const TINT_BLUE = '#4a90d9'
-const BORDER_ALPHA = '66'
-const BACKGROUND_ALPHA = '14'
 const LIMITS = [
-  { kind: 'five_hour', label: '5h', icon: '⏱', windowMs: 5 * HOUR_MS, tint: '#3fa34d' },
-  { kind: 'seven_day', label: '7d', icon: '⏲', windowMs: 7 * DAY_MS, tint: '#8a6fd1' },
+  { kind: 'five_hour', label: '5h', icon: '⏱', windowMs: 5 * HOUR_MS },
+  { kind: 'seven_day', label: '7d', icon: '⏲', windowMs: 7 * DAY_MS },
 ] as const
-const TINT_AMBER = '#d9a54a'
 // 데스크톱 칸 글자는 가장 작은 크기로: 터미널은 글자 크기가 하나라 무시한다
 const PILL_TEXT_SIZE = 'caption'
 // 데스크톱 caption 글자 한 자의 폭(앱 화면 실측 약 8.3px)을 본문 1칸(9px)에 견준 비율
@@ -77,11 +76,13 @@ const SVG_SPARK_MIN = 2
 const SVG_TRACK = '#8888884d'
 const SVG_HATCH = '#8888998c'
 const SVG_SPARK = '#888888'
+// 데스크톱 칸 안 구분선: 흐린 글자보다 더 옅은 반투명 회색(밝은·어두운 테마 공통)
+const FAINT_DIVIDER = '#80808059'
 
 // 폭이 모자랄 때 항목을 빼는 단계: 값이 작을수록 먼저 빠진다
-const DROP = { spark: 1, next: 1, reset: 2, contextTokens: 2, bar: 3 } as const
+const DROP = { spark: 1, next: 1, reset: 2, contextTokens: 2, bar: 3, compact: 3 } as const
 const DETAIL_LEVELS = 4
-// 데스크톱 1칸 폭과 칸 테두리·여백은 앱 화면 실측 기준
+// 데스크톱 1칸 폭은 앱 화면 실측 기준
 const CELL_PX = 9
 const DIVIDER_CELLS = 1
 // 줄 끝 버튼(☰ 체크리스트, ✕ 닫기) 하나의 폭
@@ -89,8 +90,8 @@ const BUTTON_CELLS = 4
 const CHECKLIST_BUTTON = '☰'
 // innerGap은 그리는 값, innerGapCells는 폭 계산에 쓰는 칸 수(데스크톱 xs 간격은 반 칸으로 추정).
 // marginCells: 데스크톱 폭 추정이 어긋나도 줄 끝 버튼이 잘리지 않도록 남겨 두는 칸
-const TERMINAL_LAYOUT = { innerGap: 1, innerGapCells: 1, outerGap: 2, paddingX: 0, frameCells: 0, iconCells: 2, marginCells: 0 } as const
-const PANEL_LAYOUT = { innerGap: 'xs', innerGapCells: 0.5, outerGap: 1, paddingX: 1, frameCells: 2, iconCells: 1, marginCells: 1 } as const
+const TERMINAL_LAYOUT = { innerGap: 1, innerGapCells: 1, outerGap: 1, iconCells: 2, marginCells: 0 } as const
+const PANEL_LAYOUT = { innerGap: 'xs', innerGapCells: 0.5, outerGap: 1, iconCells: 1, marginCells: 1 } as const
 
 const fill = atom({ plugin: 'context-gauge', key: 'fill' } as const, null)
 const history = atom({ plugin: 'context-gauge', key: 'history' } as const, [])
@@ -105,6 +106,26 @@ const toFill = (context: SessionContextUsage): ContextFill | null =>
   context.tokens === undefined || context.percent === undefined
     ? null
     : { tokens: context.tokens, window: context.window, percent: context.percent }
+
+// 모델 창 크기별 자동 압축 기준 창. 'summary'는 로컬 추정이라 요청을 보내지 않고, 읽지 못하면 저장하지 않는다.
+const compactWindows = new Map<number, number>()
+
+const compactWindowOf = async ($: EngineInterface, modelWindow: number) => {
+  const cached = compactWindows.get(modelWindow)
+  if (cached !== undefined) return cached
+  const breakdown = await $.session.usage({ breakdown: 'summary' }).then(usage => usage.context.breakdown, () => undefined)
+  if (breakdown === undefined || !(breakdown.rawMaxTokens > 0)) return undefined
+  compactWindows.set(modelWindow, breakdown.rawMaxTokens)
+  return breakdown.rawMaxTokens
+}
+
+const withCompactPercent = async ($: EngineInterface, current: ContextFill | null): Promise<ContextFill | null> => {
+  if (current === null) return null
+  const compactWindow = await compactWindowOf($, current.window)
+  if (compactWindow === undefined || compactWindow >= current.window) return current
+
+  return { ...current, compactPercent: Math.round((current.tokens / compactWindow) * FULL_PERCENT) }
+}
 
 const toLimits = (rateLimits: SessionRateLimit[]): Limit[] =>
   rateLimits.map(({ kind, percentUsed, resetsAt }) => ({ kind, percentUsed, resetsAt }))
@@ -239,7 +260,7 @@ const barCells = (used: number, elapsed: number, total: number) => {
 }
 
 type Part = { node: RenderChildren; cells: number; dropAt: number; hasDivider: boolean }
-type Pill = { key: string; tint: string; parts: Part[] }
+type Pill = { key: string; parts: Part[] }
 type Grow = (key: string) => number
 type Layout = typeof TERMINAL_LAYOUT | typeof PANEL_LAYOUT
 
@@ -257,12 +278,16 @@ const pillCells = (pill: Pill, detail: number, layout: Layout) => {
   const children = parts.length + parts.filter(({ hasDivider }) => hasDivider).length
   const content = parts.reduce((sum, { cells, hasDivider }) => sum + cells + (hasDivider ? DIVIDER_CELLS : 0), 0)
 
-  return layout.frameCells + content + Math.max(0, children - 1) * layout.innerGapCells
+  return content + Math.max(0, children - 1) * layout.innerGapCells
 }
 
-// 칸이 아닌 몫: 칸 사이·버튼 앞 간격, 줄 끝 버튼, 여유 칸
-const reservedCells = (pillCount: number, buttonCount: number, layout: Layout) =>
-  (pillCount + buttonCount - 1) * layout.outerGap + buttonCount * BUTTON_CELLS + layout.marginCells
+// 칸이 아닌 몫: 칸 사이 구분선과 그 양옆·버튼 앞 간격, 줄 끝 버튼, 여유 칸
+const reservedCells = (pillCount: number, buttonCount: number, layout: Layout) => {
+  const separators = Math.max(0, pillCount - 1)
+
+  return (pillCount + separators + buttonCount - 1) * layout.outerGap + separators * DIVIDER_CELLS +
+    buttonCount * BUTTON_CELLS + layout.marginCells
+}
 
 // 칸이 나눠 받는 폭의 비율: 체크리스트 칸은 다른 칸의 3분의 2, 나머지는 같다
 const PILL_WEIGHTS: Record<string, number> = { checklist: 2 / 3 }
@@ -321,7 +346,7 @@ export const register: Register = (on, options) => {
       description: 'Show or hide the usage gauge above the prompt',
     })
     const usage = await $.session.usage()
-    const current = toFill(usage.context)
+    const current = await withCompactPercent($, toFill(usage.context))
     await update($, fill, () => current)
     if (current !== null) await update($, history, points => pushHistory(points, current.tokens))
     await update($, limits, () => toLimits(usage.rateLimits))
@@ -340,7 +365,7 @@ export const register: Register = (on, options) => {
 
   on('session.measure', async ($, e, next) => {
     if (e.changed.includes('context')) {
-      const current = toFill(e.context)
+      const current = await withCompactPercent($, toFill(e.context))
       await update($, fill, () => current)
       if (current !== null) await update($, history, points => pushHistory(points, current.tokens))
       if (current !== null && isAutoHandoff) await requestHandoff($, current.percent)
@@ -400,9 +425,9 @@ export const register: Register = (on, options) => {
 
     const color = colorOf(current.percent, CONTEXT_LEVEL_PERCENTS)
     const contextLabel = tokensLabel(current.tokens)
+    const compactLabel = current.compactPercent === undefined ? undefined : `${COMPACT_LABEL} ${current.compactPercent}%`
     const contextPill: Pill = {
       key: 'context',
-      tint: TINT_BLUE,
       parts: [
         textPart(<Text size={PILL_TEXT_SIZE} color={color}>{LEVEL_ICONS[levelOf(current.percent, CONTEXT_LEVEL_PERCENTS)]}</Text>, layout.iconCells),
         textPart(<Text size={PILL_TEXT_SIZE} bold>{contextLabel}</Text>, contextLabel.length, DROP.contextTokens),
@@ -414,6 +439,10 @@ export const register: Register = (on, options) => {
               DROP.spark,
             ),
         textPart(<Text size={PILL_TEXT_SIZE} color={color}>{current.percent}%</Text>, `${current.percent}%`.length),
+        ...(compactLabel === undefined ? [] : [
+          textPart(<Text size={PILL_TEXT_SIZE} color={colorOf(current.compactPercent!, CONTEXT_LEVEL_PERCENTS)}>{compactLabel}</Text>,
+            compactLabel.length + COMPACT_WIDE_CELLS, DROP.compact, true),
+        ]),
       ],
     }
 
@@ -452,7 +481,6 @@ export const register: Register = (on, options) => {
       return [
         {
           key: style.kind,
-          tint: style.tint,
           parts: [
             textPart(<Text size={PILL_TEXT_SIZE}>{style.icon}</Text>, layout.iconCells),
             textPart(<Text size={PILL_TEXT_SIZE}>{style.label}</Text>, style.label.length),
@@ -496,7 +524,6 @@ export const register: Register = (on, options) => {
       return [
         {
           key: 'checklist',
-          tint: TINT_AMBER,
           parts: [
             textPart(<Text size={PILL_TEXT_SIZE}>{CHECKLIST_ICON}</Text>, layout.iconCells),
             textPart(<Text size={PILL_TEXT_SIZE} bold color={isComplete ? CHECKLIST_DONE_COLOR : undefined}>{countLabel}</Text>, countLabel.length),
@@ -537,32 +564,16 @@ export const register: Register = (on, options) => {
     }
     const pills = pillsWith(growOf)
     const minWidthOf = (pill: Pill) => (isEqual ? slotOf(pill.key) : undefined)
-    const divider = <Text size={PILL_TEXT_SIZE} dimColor>│</Text>
+    const divider = isTerminal
+      ? <Text size={PILL_TEXT_SIZE} dimColor>│</Text>
+      : <Text size={PILL_TEXT_SIZE} color={FAINT_DIVIDER}>│</Text>
     const drawPill = (pill: Pill) => {
       const children = visibleParts(pill, detail).flatMap(({ node, hasDivider }) =>
         hasDivider ? [divider, node] : [node],
       )
 
-      return isTerminal ? (
+      return (
         <Box key={pill.key} flexDirection="row" alignItems="center" justifyContent="center" flexGrow={weightOf(pill)} flexShrink={0} minWidth={minWidthOf(pill)} gap={layout.innerGap}>
-          {children}
-        </Box>
-      ) : (
-        <Box
-          key={pill.key}
-          flexDirection="row"
-          alignItems="center"
-          justifyContent="center"
-          flexGrow={weightOf(pill)}
-          flexShrink={0}
-          minWidth={minWidthOf(pill)}
-          gap={layout.innerGap}
-          paddingX={layout.paddingX}
-          paddingY={0}
-          borderStyle="round"
-          borderColor={`${pill.tint}${BORDER_ALPHA}`}
-          backgroundColor={`${pill.tint}${BACKGROUND_ALPHA}`}
-        >
           {children}
         </Box>
       )
@@ -576,7 +587,9 @@ export const register: Register = (on, options) => {
         overflow="hidden"
         gap={layout.outerGap}
       >
-        {pills.map(drawPill)}
+        {pills.flatMap((pill, index) => index === 0
+          ? [drawPill(pill)]
+          : [<Box key={`gap-${pill.key}`} flexShrink={0}><Text size={PILL_TEXT_SIZE} bold>│</Text></Box>, drawPill(pill)])}
         {progress === null ? null : (
           <Button key="checklist-open" label={CHECKLIST_BUTTON} onPress={() => void toggleChecklistPane($)} />
         )}
